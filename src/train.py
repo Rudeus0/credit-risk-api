@@ -18,8 +18,8 @@ def features(credit: pd.DataFrame) -> pd.DataFrame:
     # Converts the target labels ('good', 'bad') into binary numerical values.
 
     num_credit = credit.select_dtypes(include=["number"])
-    # Select only numeric columns — includes 'class' after map()
-    # No encoding needed — API input will match these exact columns
+    # Select only numeric columns —> includes 'class' after map()
+    # No encoding needed —> API input will match these exact columns
 
     return num_credit
 
@@ -46,8 +46,8 @@ def build_pipeline() -> Pipeline:
         [
             ("scaler", StandardScaler()),  # Standardizes features to mean=0, std=1
             ("classifier", LogisticRegression(max_iter=1000, random_state=42)),
-            # max_iter=1000 — gives model enough iterations to converge
-            # random_state=42 — makes results reproducible across runs
+            # max_iter=1000 -> gives model enough iterations to converge
+            # random_state=42 -> makes results reproducible across runs
         ]
     )
 

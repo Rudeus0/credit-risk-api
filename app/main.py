@@ -1,36 +1,44 @@
+import json
+from contextlib import asynccontextmanager
+from pathlib import Path
+
 import joblib
 import pandas as pd
-from fastapi import FastAPI
-from pydantic import BaseModel
+from fastapi import FastAPI, Request
 
-app = FastAPI(title="CREDIT RISK API")
+from app.schemas import CreditApplication, Prediction
 
-
-pipeline = joblib.load("models/model.pkl")
-
-
-class CreditInput(BaseModel):
-    duration: float
-    credit_amount: float
-    installment_commitment: float
-    residence_since: float
-    age: float
-    existing_credits: float
-    num_dependents: float
+ROOT = Path(__file__).resolve().parent.parent
+MODEL_PATH = ROOT / "models" / "model.pkl"
+META_PATH = ROOT / "models" / "model_meta.json"
 
 
-@app.get("/")
-def root():
-    return {"title": "Credit Risk Api", "message": "Running"}
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    app.state.model = joblib.load(MODEL_PATH)
+    app.state.meta = json.loads(META_PATH.read_text())
+    yield
 
 
-@app.post("/predict")
-def predict(data: CreditInput):
-    input_df = pd.DataFrame([data.model_dump()])
-    prediction = pipeline.predict(input_df)[0]
-    probability = pipeline.predict_proba(input_df)[0][1]
-    return {
-        "prediction": int(prediction),
-        "risk": "bad" if prediction == 1 else "good",
-        "probability": round(float(probability), 4),
-    }
+app = FastAPI(title="Credit Risk API", version="2.0.0", lifespan=lifespan)
+
+
+@app.get("/health")
+def health(request: Request):
+    return {"status": "ok", "model_version": request.app.state.meta["model_version"]}
+
+
+@app.post("/predict", response_model=Prediction)
+def predict(application: CreditApplication, request: Request):
+    model = request.app.state.model
+    meta = request.app.state.meta
+    row = pd.DataFrame([application.model_dump()])
+    proba = float(model.predict_proba(row)[0, 1])
+    high_risk = proba >= meta["threshold"]
+    return Prediction(
+        prediction=int(high_risk),
+        risk="bad" if high_risk else "good",
+        probability_bad=round(proba, 4),
+        threshold=meta["threshold"],
+        model_version=meta["model_version"],
+    )

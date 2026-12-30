@@ -1,209 +1,133 @@
 # Credit Risk API
 
-End-to-end ML system — data → features → model → REST API → deployed to production.
+A REST API that estimates whether a loan applicant is a bad credit risk and returns an approve or reject decision based on the cost of each kind of mistake.
 
-## Live API
-**https://credit-risk-api-a99j.onrender.com/docs**
+**Stack:** Python 3.12, scikit-learn, pandas, FastAPI, Pydantic, pytest, Docker, GitHub Actions
 
-Test the `/predict` endpoint directly in your browser.
+**Live docs:** https://credit-risk-api-a99j.onrender.com/docs (free tier: the first request is slow)
 
-> Note: Free tier spins down after inactivity — first request may take ~30 seconds to wake up.
+## Problem
 
----
+A lender can make two mistakes, and they do not cost the same:
 
-## What This Project Demonstrates
+| Mistake | Cost |
+|---|---|
+| Approving an applicant who turns out bad | 5 |
+| Rejecting an applicant who would have repaid | 1 |
 
-| Skill | Implementation |
-|-------|---------------|
-| ML Pipeline | scikit-learn `Pipeline([scaler, model])` — preprocessing + training in one object |
-| Model Persistence | `joblib.dump/load` — save and reload trained pipeline |
-| REST API | FastAPI `/predict` endpoint with Pydantic input validation |
-| Production Deployment | Render — live HTTPS URL, auto-deploys on git push |
-| Modular Code | `src/train.py` → `app/main.py` — separated concerns |
+These costs come from the dataset's cost matrix. Accuracy ignores this difference, and with 70% good loans, approving everyone already scores 70%.
 
----
+## Data
 
-## Project Structure
+German Credit data (UCI Statlog, Kaggle copy): 1,000 applicants, 700 good and 300 bad.
+The model uses 18 features: 7 numeric and 11 categorical.
 
-```
-credit-risk-api/
-├── app/
-│   ├── __init__.py
-│   └── main.py           FastAPI app with /predict endpoint
-├── data/
-│   └── credit_customers.csv
-├── models/
-│   └── model.pkl         trained Pipeline (scaler + model)
-├── src/
-│   └── train.py          load, features, split, pipeline, train, save
-├── tests/
-│   └── test_predict.py
-├── main.py               orchestrator: runs full training pipeline
-├── requirements.txt
-├── render.yaml           Render deployment config
-├── .gitignore
-└── README.md
-```
+`personal_status` (includes sex) and `foreign_worker` are excluded. Including them changed cross-validated ROC-AUC only from 0.769 to 0.775. `age` is still used, which a real lender would need to review.
 
----
+## Method
 
-## Dataset
+1. Stratified 80/20 train and test split (seed 42).
+2. One `Pipeline`: `StandardScaler` for numbers, `OneHotEncoder` for categories, then the classifier. Preprocessing is fitted on training folds only.
+3. Models compared with 5-fold cross-validation repeated 3 times, on the training split only.
+4. Threshold chosen on out-of-fold training predictions to minimise total cost.
+5. Final evaluation on the 200-row test set, with bootstrap 95% intervals.
 
-- **Source:** German Credit Risk dataset (ppb00x/credit-risk-customers on Kaggle)
-- **Size:** 1,000 rows × 21 columns
-- **Target:** `class` — good=0 (no default), bad=1 (defaulted)
-- **Features used:** 7 numeric columns (duration, credit_amount, installment_commitment, residence_since, age, existing_credits, num_dependents)
+## Model comparison
 
----
+| Model | ROC-AUC (cross-validation) |
+|---|---|
+| Random forest | 0.783 ± 0.037 |
+| Histogram gradient boosting | 0.775 ± 0.034 |
+| **Logistic regression (selected)** | **0.769 ± 0.047** |
+| Baseline: logistic regression, 7 numeric features | 0.624 ± 0.039 |
 
-## Model
+Logistic regression is within one standard deviation of the best model and is the easiest to explain.
 
-```
-Pipeline:
-  Step 1 → StandardScaler    — standardizes features to mean=0, std=1
-  Step 2 → LogisticRegression — binary classification (good/bad loan)
+## Test results (200 rows, 60 bad)
 
-Advantage over P7:
-  Pipeline saves scaler + model as one object — no separate scaler.pkl
-  Prevents data leakage — scaler fitted only on training data
-```
+| Metric | Value |
+|---|---|
+| ROC-AUC | 0.803 (95% interval 0.73 to 0.87); baseline 0.687 |
+| Recall on bad loans | 0.87 (95% interval 0.78 to 0.95) |
+| Precision on bad loans | 0.40 |
+| Brier score | 0.155 |
 
----
+| At threshold 0.15 | Predicted good | Predicted bad |
+|---|---|---|
+| Actually good | 61 | 79 |
+| Actually bad | 8 | 52 |
 
-## API Endpoints
+| Policy | Total cost |
+|---|---|
+| Model at 0.15 | **119** |
+| Reject everyone | 140 |
+| Model at 0.5 | 152 |
+| Approve everyone | 300 |
 
-### GET /
-Health check — confirms API is running.
+**Trade-off:** the model rejects 131 of 200 applicants. It is much cheaper than approving everyone (60% less) but only 15% cheaper than rejecting everyone.
 
-```json
-{
-  "title": "Credit Risk API",
-  "status": "running"
-}
+## API
+
+| Endpoint | Purpose |
+|---|---|
+| `GET /health` | Status and model version |
+| `POST /predict` | Score one applicant |
+
+Invalid requests get a `422`: a missing or unknown field, an unknown category, a wrong type, or a number out of range.
+
+```bash
+curl -X POST http://127.0.0.1:8000/predict -H "Content-Type: application/json" -d '{"duration":6,"credit_amount":1169,"installment_commitment":4,"residence_since":4,"age":67,"existing_credits":2,"num_dependents":1,"checking_status":"<0","credit_history":"critical/other existing credit","purpose":"radio/tv","savings_status":"no known savings","employment":">=7","other_parties":"none","property_magnitude":"real estate","other_payment_plans":"none","housing":"own","job":"skilled","own_telephone":"yes"}'
 ```
 
-### POST /predict
-Accepts loan applicant data, returns risk prediction.
+Response:
 
-**Input:**
-```json
-{
-  "duration": 12,
-  "credit_amount": 3000,
-  "installment_commitment": 2,
-  "residence_since": 3,
-  "age": 30,
-  "existing_credits": 1,
-  "num_dependents": 1
-}
-```
-
-**Output:**
 ```json
 {
   "prediction": 0,
   "risk": "good",
-  "probability": 0.1752
+  "probability_bad": 0.0465,
+  "threshold": 0.14999999999999997,
+  "model_version": "logreg-20261230"
 }
 ```
 
-| Field | Description |
-|-------|-------------|
-| prediction | 0 = good loan, 1 = bad loan |
-| risk | "good" or "bad" |
-| probability | probability of default (0.0 to 1.0) |
-
----
-
-## Test Results
-
-| Input Profile | Prediction | Probability |
-|---------------|------------|-------------|
-| Short loan, low amount, mid age | good | 0.18 |
-| Long loan, high amount, young age | bad | 0.75 |
-
----
-
-## What's New vs P7 (Credit Risk Classifier)
-
-| P7 | P11 |
-|----|-----|
-| Jupyter notebook + src pipeline | REST API endpoint |
-| Manual scaler + model separately | sklearn Pipeline — one object |
-| Results printed to terminal | JSON response to any client |
-| Local only | Deployed — live HTTPS URL |
-| No deployment | Render deployment with auto-redeploy |
-
----
-
-## How to Run Locally
+## Run locally
 
 ```bash
-git clone https://github.com/Rudeus0/credit-risk-api.git
-cd credit-risk-api
-
-python -m venv .venv
-.venv\Scripts\activate      # Windows
-source .venv/bin/activate   # Mac/Linux
-
-pip install -r requirements.txt
-
-# Train and save model
-python main.py
-
-# Start API server
-uvicorn app.main:app --reload
-
-# Open in browser
-http://127.0.0.1:8000/docs
+pip install -r requirements-dev.txt
+python -m scripts.compare_models   # cross-validation table
+python main.py                     # train, evaluate, save model and metrics
+python -m pytest -q
+uvicorn app.main:app --reload      # http://127.0.0.1:8000/docs
 ```
 
----
+With Docker:
 
-## Bugs Fixed During Development
-
-### Bug 1 — Pipeline instance vs class
-```python
-# WRONG
-Pipeline.fit(X_train, y_train)
-
-# CORRECT
-pipeline.fit(X_train, y_train)
+```bash
+docker build -t credit-risk-api .
+docker run --rm -p 8000:8000 credit-risk-api
 ```
 
-### Bug 2 — Wrong API endpoint path
-```python
-# WRONG
-@app.post("/models/model.pkl")
+## Project structure
 
-# CORRECT
-@app.post("/predict")
+```
+app/main.py               API endpoints
+app/schemas.py            request and response validation
+src/schema.py             column names shared by training and tests
+src/train.py              pipeline, threshold, evaluation
+scripts/                  model comparison and category listing
+tests/                    API tests and cost-function tests
+results/                  saved metrics
+main.py                   runs training
 ```
 
-### Bug 3 — Data not found on Render
-```
-models/ and data/ were gitignored — Render couldn't find CSV
-Fix: committed data/credit_customers.csv directly for deployment
-```
+## Limits
 
-### Bug 4 — Path() vs path()
-```python
-# WRONG — lowercase string, not pathlib class
-path("models").mkdir(exist_ok=True)
+- Small, old benchmark dataset. Not suitable for real lending decisions.
+- Probabilities are only roughly calibrated, especially for low-risk applicants.
+- No fairness analysis beyond excluding two columns.
+- The saved model is trained on 80% of the data.
+- No monitoring for data drift.
 
-# CORRECT
-Path("models").mkdir(exist_ok=True)
-```
-
----
-
-## Tech Stack
-
-- Python 3.12
-- scikit-learn — Pipeline, StandardScaler, LogisticRegression
-- FastAPI — REST API framework
-- Pydantic — input validation
-- Uvicorn — ASGI server
-- joblib — model serialization
-- pandas — data manipulation
-- Render — deployment platform
+## How this was built
+Built with help from AI tools. I ran and tested the code.

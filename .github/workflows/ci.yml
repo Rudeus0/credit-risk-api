@@ -1,0 +1,27 @@
+name: ci
+
+on: [push, pull_request]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements-dev.txt
+      - run: python main.py          # trains the model; models/ is not committed
+      - run: python -m pytest -q
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: docker build -t credit-risk-api .
+      - run: docker run -d -p 8000:8000 --name api credit-risk-api
+      - name: Wait for the API and call /health
+        run: |
+          for i in $(seq 1 30); do curl -fs http://localhost:8000/health && exit 0; sleep 2; done
+          docker logs api
+          exit 1
